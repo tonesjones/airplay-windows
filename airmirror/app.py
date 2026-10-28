@@ -97,8 +97,20 @@ def load_settings(path: Path) -> dict:
         saved = json.loads(path.read_text("utf-8"))
     except (OSError, ValueError):
         return settings
-    if isinstance(saved, dict):
-        settings.update({k: v for k, v in saved.items() if k in settings})
+    if not isinstance(saved, dict):
+        return settings
+    # A value of the wrong type or an unknown choice keeps its default instead of crashing later.
+    choices = {"quality": QUALITY, "encoder": ENCODERS}
+    for key, default in settings.items():
+        if key not in saved:
+            continue
+        value = saved[key]
+        if key == "display":
+            valid = value is None or type(value) is int
+        else:
+            valid = type(value) is type(default) and (key not in choices or value in choices[key])
+        if valid:
+            settings[key] = value
     recent = settings["recent_tvs"]
     recent = recent if isinstance(recent, list) else []
     settings["recent_tvs"] = [t for t in recent if isinstance(t, dict) and t.get("ip")]
@@ -1044,7 +1056,12 @@ class App:
         ip = self.tv["ip"]
 
         def work():
-            port = probe.find_port(ip)
+            try:
+                port = probe.find_port(ip)
+            except Exception as exc:
+                error = exc  # `exc` is unbound once the except block ends
+                self.events.put((self.generation, "call", lambda: self._probe_failed(ip, error)))
+                return
             self.events.put((self.generation, "call", lambda: self._probed(ip, port)))
 
         threading.Thread(target=work, daemon=True).start()
@@ -1063,6 +1080,15 @@ class App:
                 self.start()
             else:
                 self._probe()  # keep trying quietly until it answers or Cancel
+
+    def _probe_failed(self, ip: str, exc: Exception) -> None:
+        self.probing = False
+        self._log(f"[probe] scan of {ip} failed: {exc}")
+        if self.start_when_found:  # don't retry at once: a scan that raised will likely raise again
+            self.start_when_found = False
+            self.active = False
+            self._error_text = error_text("unreachable", self.target_name)
+            self.render()
 
     # -- start / stop -----------------------------------------------------
     def _options(self) -> dict:

@@ -41,6 +41,21 @@ def test_load_settings_defaults_and_bad_files(tmp_path):
     loaded = load_settings(saved)
     assert loaded["quality"] == "Smooth" and "unknown" not in loaded
 
+    bad = {
+        "quality": [],
+        "encoder": "turbo",
+        "sound": "yes",
+        "tv_ip": 5,
+        "display": True,
+        "recent_tvs": {},
+    }
+    saved.write_text(json.dumps(bad), "utf-8")
+    assert load_settings(saved) == missing
+
+    saved.write_text(json.dumps({"display": 1, "mute_pc": False}), "utf-8")
+    loaded = load_settings(saved)
+    assert loaded["display"] == 1 and loaded["mute_pc"] is False
+
 
 def test_tv_id_prefers_device_id():
     assert tv_id({"device_id": "a", "name": "TV"}) == "a"
@@ -217,6 +232,24 @@ def test_gui_uses_a_typed_ip_and_learns_its_id_from_mdns(app, monkeypatch):
     app._set_receivers(app.receivers)
     assert app.tv["device_id"] == "a"
     assert json.loads(app.settings_path.read_text("utf-8"))["tv"] == "a"
+
+
+def test_gui_recovers_from_a_scan_that_raises(app, monkeypatch):
+    def broken(ip):
+        raise OSError("no route")
+
+    monkeypatch.setattr("airmirror.app.probe.find_port", broken)
+    assert pump(app.root, lambda: app.searched)
+    app.use_tv_ip("10.9.9.9")
+    app.start()
+    assert pump(app.root, lambda: not app.probing and not app.active)
+    assert not app.start_when_found
+    assert any("scan of 10.9.9.9 failed: no route" in line for line in app.logs)
+
+    monkeypatch.setattr("airmirror.app.probe.find_port", lambda ip: 4242)
+    app.start()
+    assert pump(app.root, lambda: app.pin_dialog is not None)  # a later Start scans again
+    assert app.probed == ("10.9.9.9", 4242)
 
 
 def test_menu_offers_tvs_that_worked_before(tk_root, tmp_path, monkeypatch):
