@@ -1,0 +1,236 @@
+Subject: Keep captured frames on the GPU when NVENC needs no scaling
+
+The Windows path copied every ddagrab frame to system memory and ran it
+through FFmpeg's CPU scaler even when the display already had the
+receiver's size. On the test PC at 30 fps that took about 28-42% of
+one core, and handing the D3D11 frames straight to NVENC took about 2%.
+Do that when the unrotated display matches the canvas exactly, and fall
+back to the copy when the GPU path fails to start, for example because the
+display belongs to a GPU without NVENC.
+
+Matching sizes needs physical pixels, so also opt out of DPI
+virtualization: a 2560x1440 display at 125% was listed as 2048x1152.
+Applies on top of 0002. LGPL-3.0-or-later, as upstream.
+
+diff --git a/internal/airplay/capture.go b/internal/airplay/capture.go
+index 2feb610..a7de7c0 100644
+--- a/internal/airplay/capture.go
++++ b/internal/airplay/capture.go
+@@ -41,6 +41,13 @@ type CaptureConfig struct {
+ 	X11WindowName string
+ 	DisplayIndex  int // Windows DXGI output index used by FFmpeg ddagrab
+ 
++	// nativeWidth/nativeHeight are the Windows display's own pixel size, zero
++	// when unknown or rotated. gpuFrames hands captured frames to NVENC without
++	// copying them through system memory; it cannot scale.
++	nativeWidth  int
++	nativeHeight int
++	gpuFrames    bool
++
+ 	ShowCursor bool // show the mouse cursor in the captured video (Wayland and X11)
+ 
+ 	RestoreToken     string
+diff --git a/internal/airplay/capture_windows.go b/internal/airplay/capture_windows.go
+index 4d33b58..ec72fbf 100644
+--- a/internal/airplay/capture_windows.go
++++ b/internal/airplay/capture_windows.go
+@@ -59,6 +59,11 @@ func prepareWindowsCapture(ctx context.Context, cfg CaptureConfig) (*CapturePrep
+ 	if err := validateWindowsDisplayIndex(displays, cfg.DisplayIndex); err != nil {
+ 		return nil, err
+ 	}
++	for _, display := range displays {
++		if display.Index == cfg.DisplayIndex && !display.Rotated {
++			cfg.nativeWidth, cfg.nativeHeight = display.Width, display.Height
++		}
++	}
+ 
+ 	return &CapturePreparation{
+ 		ctx:               ctx,
+@@ -77,6 +82,14 @@ func validateWindowsDisplayIndex(displays []Display, index int) error {
+ 	return fmt.Errorf("display index %d is not an attached output on the default D3D11 adapter (use -list-displays to see available indices)", index)
+ }
+ 
++// windowsGPUFramesFit reports whether NVENC can encode the captured frames as
++// they are: the display is exactly the size of the receiver's canvas.
++func windowsGPUFramesFit(cfg CaptureConfig) bool {
++	return cfg.HWAccel == "nvenc" &&
++		cfg.nativeWidth > 0 && cfg.nativeWidth == cfg.MaxWidth && cfg.nativeWidth%2 == 0 &&
++		cfg.nativeHeight > 0 && cfg.nativeHeight == cfg.MaxHeight && cfg.nativeHeight%2 == 0
++}
++
+ func buildWindowsFFmpegArgs(cfg CaptureConfig) ([]string, error) {
+ 	fps := cfg.FPS
+ 	if fps <= 0 {
+@@ -141,10 +154,11 @@ func buildWindowsFFmpegArgs(cfg CaptureConfig) ([]string, error) {
+ 		"-nostdin",
+ 		"-f", "lavfi",
+ 		"-i", input,
+-		"-vf", strings.Join(filters, ","),
+-		"-an",
+-		"-c:v", encoder,
+ 	}
++	if !cfg.gpuFrames {
++		args = append(args, "-vf", strings.Join(filters, ","), "-pix_fmt", "yuv420p")
++	}
++	args = append(args, "-an", "-c:v", encoder)
+ 	args = append(args, encoderArgs...)
+ 	args = append(args,
+ 		"-b:v", fmt.Sprintf("%dk", bitrate),
+@@ -154,7 +168,6 @@ func buildWindowsFFmpegArgs(cfg CaptureConfig) ([]string, error) {
+ 		"-keyint_min", strconv.Itoa(keyint),
+ 		"-sc_threshold", "0",
+ 		"-bf", "0",
+-		"-pix_fmt", "yuv420p",
+ 		"-flush_packets", "1",
+ 		"-f", "h264",
+ 		"pipe:1",
+@@ -166,6 +179,20 @@ func startPreparedWindowsCapture(startupCtx, lifetimeCtx context.Context, cfg Ca
+ 	startupCtx, cancelStartup := context.WithTimeout(normalizeContext(startupCtx), captureStartupBudget)
+ 	defer cancelStartup()
+ 	lifetimeCtx = normalizeContext(lifetimeCtx)
++	if windowsGPUFramesFit(cfg) {
++		gpu := cfg
++		gpu.gpuFrames = true
++		capture, err := startWindowsCaptureAttempt(startupCtx, lifetimeCtx, gpu)
++		if err == nil || startupCtx.Err() != nil {
++			return capture, err
++		}
++		// For example, the display belongs to a GPU that has no NVENC.
++		log.Printf("[CAPTURE] GPU frames failed; copying through system memory instead: %v", err)
++	}
++	return startWindowsCaptureAttempt(startupCtx, lifetimeCtx, cfg)
++}
++
++func startWindowsCaptureAttempt(startupCtx, lifetimeCtx context.Context, cfg CaptureConfig) (*ScreenCapture, error) {
+ 	captureCtx, cancel := context.WithCancel(lifetimeCtx)
+ 
+ 	args, err := buildWindowsFFmpegArgs(cfg)
+@@ -178,7 +205,7 @@ func startPreparedWindowsCapture(startupCtx, lifetimeCtx context.Context, cfg Ca
+ 		cancel()
+ 		return nil, fmt.Errorf("find FFmpeg: %w", err)
+ 	}
+-	log.Printf("[CAPTURE] using FFmpeg Desktop Duplication display %d with H.264", cfg.DisplayIndex)
++	log.Printf("[CAPTURE] using FFmpeg Desktop Duplication display %d with H.264 (GPU frames: %t)", cfg.DisplayIndex, cfg.gpuFrames)
+ 	dbg("[CAPTURE] ffmpeg %s", strings.Join(args, " "))
+ 	cmd := exec.CommandContext(captureCtx, ffmpeg, args...)
+ 
+diff --git a/internal/airplay/capture_windows_test.go b/internal/airplay/capture_windows_test.go
+index e79d404..17a36e3 100644
+--- a/internal/airplay/capture_windows_test.go
++++ b/internal/airplay/capture_windows_test.go
+@@ -76,3 +76,40 @@ func TestValidateWindowsDisplayIndexUsesNativeOutputIndex(t *testing.T) {
+ 		}
+ 	}
+ }
++
++func TestWindowsGPUFramesNeedAnExactUnscaledFit(t *testing.T) {
++	fit := CaptureConfig{HWAccel: "nvenc", nativeWidth: 1920, nativeHeight: 1080, MaxWidth: 1920, MaxHeight: 1080}
++	if !windowsGPUFramesFit(fit) {
++		t.Fatal("a 1080p display on a 1080p canvas should stay on the GPU")
++	}
++	for name, change := range map[string]func(*CaptureConfig){
++		"software encoder": func(c *CaptureConfig) { c.HWAccel = "none" },
++		"larger display":   func(c *CaptureConfig) { c.nativeWidth, c.nativeHeight = 2560, 1440 },
++		"other shape":      func(c *CaptureConfig) { c.nativeHeight = 1200 },
++		"unknown size":     func(c *CaptureConfig) { c.nativeWidth, c.nativeHeight = 0, 0 },
++		"no canvas":        func(c *CaptureConfig) { c.MaxWidth, c.MaxHeight = 0, 0 },
++	} {
++		cfg := fit
++		change(&cfg)
++		if windowsGPUFramesFit(cfg) {
++			t.Errorf("%s: GPU frames were accepted", name)
++		}
++	}
++}
++
++func TestBuildWindowsFFmpegArgsForGPUFramesHasNoFilters(t *testing.T) {
++	cfg := CaptureConfig{HWAccel: "nvenc", VideoCodec: VideoCodecH264, MaxWidth: 1920, MaxHeight: 1080}
++	for _, gpu := range []bool{false, true} {
++		cfg.gpuFrames = gpu
++		args, err := buildWindowsFFmpegArgs(cfg)
++		if err != nil {
++			t.Fatal(err)
++		}
++		joined := strings.Join(args, " ")
++		for _, option := range []string{"-vf ", "hwdownload", "-pix_fmt"} {
++			if strings.Contains(joined, option) == gpu {
++				t.Errorf("gpuFrames=%t: FFmpeg args %q, %q present = %t", gpu, joined, option, !gpu)
++			}
++		}
++	}
++}
+diff --git a/internal/airplay/display.go b/internal/airplay/display.go
+index b64247b..84d6e71 100644
+--- a/internal/airplay/display.go
++++ b/internal/airplay/display.go
+@@ -12,6 +12,7 @@ type Display struct {
+ 	Width   int
+ 	Height  int
+ 	Primary bool
++	Rotated bool // shown at 90, 180 or 270 degrees; capture delivers it unrotated
+ }
+ 
+ func (d Display) String() string {
+diff --git a/internal/airplay/display_windows.go b/internal/airplay/display_windows.go
+index d3e76c0..c6f2aef 100644
+--- a/internal/airplay/display_windows.go
++++ b/internal/airplay/display_windows.go
+@@ -5,6 +5,7 @@ package airplay
+ import (
+ 	"fmt"
+ 	"runtime"
++	"sync"
+ 	"syscall"
+ 	"unsafe"
+ 
+@@ -26,6 +27,8 @@ const (
+ 	dxgiGetAdapterSlot    = 7
+ 	dxgiEnumOutputsSlot   = 7
+ 	dxgiOutputGetDescSlot = 7
++
++	dxgiRotationIdentity = 1 // DXGI_MODE_ROTATION_UNSPECIFIED is 0
+ )
+ 
+ type winRect struct {
+@@ -60,6 +63,7 @@ type displayCOMObject struct {
+ var (
+ 	user32DLL             = windows.NewLazySystemDLL("user32.dll")
+ 	procGetMonitorInfoW   = user32DLL.NewProc("GetMonitorInfoW")
++	procSetDPIContext     = user32DLL.NewProc("SetProcessDpiAwarenessContext")
+ 	d3d11DLL              = windows.NewLazySystemDLL("d3d11.dll")
+ 	procD3D11CreateDevice = d3d11DLL.NewProc("D3D11CreateDevice")
+ 	iidDXGIDevice         = windows.GUID{
+@@ -70,6 +74,17 @@ var (
+ 	}
+ )
+ 
++// usePhysicalPixels opts this process out of DPI virtualization. Without it,
++// Windows reports a 2560x1440 display at 125% scaling as 2048x1152, while
++// FFmpeg captures all 2560x1440 pixels. Older Windows without this call keeps
++// the scaled sizes.
++var usePhysicalPixels = sync.OnceFunc(func() {
++	const perMonitorAwareV2 = ^uintptr(3) // DPI_AWARENESS_CONTEXT -4
++	if procSetDPIContext.Find() == nil {
++		_, _, _ = procSetDPIContext.Call(perMonitorAwareV2)
++	}
++})
++
+ // ListDisplays enumerates attached outputs of the default hardware D3D11
+ // device, matching FFmpeg ddagrab's default device and EnumOutputs order.
+ // Outputs on other adapters are not addressable by that capture backend.
+@@ -80,6 +95,7 @@ func ListDisplays() ([]Display, error) {
+ 	if err := procGetMonitorInfoW.Find(); err != nil {
+ 		return nil, fmt.Errorf("load GetMonitorInfoW: %w", err)
+ 	}
++	usePhysicalPixels()
+ 
+ 	// FFmpeg's d3d11va default uses these same arguments, including video
+ 	// support, with no feature-level override or immediate context requested.
+@@ -191,6 +207,7 @@ func listDXGIDisplays(adapter *displayCOMObject, isPrimary func(uintptr) (bool,
+ 			Width:   int(desc.DesktopCoordinates.Right - desc.DesktopCoordinates.Left),
+ 			Height:  int(desc.DesktopCoordinates.Bottom - desc.DesktopCoordinates.Top),
+ 			Primary: primary,
++			Rotated: desc.Rotation > dxgiRotationIdentity,
+ 		})
+ 	}
+ 	if len(displays) == 0 {

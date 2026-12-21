@@ -29,3 +29,19 @@ def test_mute_then_restore_puts_back_previous_state(original_mute):
 def test_restore_without_mute_changes_nothing(original_mute):
     pcmute.SpeakerMute().restore()
     assert pcmute.get_mute() is original_mute
+
+
+def test_restore_targets_the_device_that_was_muted(original_mute, monkeypatch):
+    speakers = pcmute.SpeakerMute()
+    speakers.mute()
+    muted_id = speakers._muted[0]
+    restored = []
+    real = pcmute.set_mute
+    monkeypatch.setattr(
+        pcmute,
+        "set_mute",
+        lambda on, device_id=None: restored.append(device_id) or real(on, device_id),
+    )
+    speakers.restore()
+    assert muted_id and restored == [muted_id]
+    assert pcmute.get_mute() is original_mute

@@ -2,29 +2,22 @@ import json
 import sys
 import time
 import tkinter as tk
-import zlib
 from pathlib import Path
 
 import pytest
 
 from airmirror import icon
-from airmirror.app import ENCODERS, App, display_names, error_text, load_settings, tv_id
-from airmirror.ui import rounded_png
+from airmirror.app import (
+    ENCODERS,
+    PROBE_RETRY_S,
+    App,
+    display_names,
+    error_text,
+    load_settings,
+    tv_id,
+)
 
 FAKE = str(Path(__file__).with_name("fake_sender.py"))
-
-
-def test_rounded_png_is_a_valid_rgba_image():
-    data = rounded_png(20, 10, 4, "#4cc2ff")
-    assert data.startswith(b"\x89PNG\r\n\x1a\n")
-    idat = data.index(b"IDAT")
-    size = int.from_bytes(data[idat - 4 : idat], "big")
-    raw = zlib.decompress(data[idat + 4 : idat + 4 + size])
-    assert len(raw) == 10 * (1 + 20 * 4)
-    first_row, middle_row = raw[1:81], raw[5 * 81 + 1 : 6 * 81]
-    assert first_row[3] == 0  # corner is transparent
-    assert middle_row[40 + 3] == 255  # inside is opaque
-    assert middle_row[40:43] == bytes((0x4C, 0xC2, 0xFF))
 
 
 def test_load_settings_defaults_and_bad_files(tmp_path):
@@ -40,6 +33,21 @@ def test_load_settings_defaults_and_bad_files(tmp_path):
     saved.write_text(json.dumps({"quality": "Smooth", "unknown": 1}), "utf-8")
     loaded = load_settings(saved)
     assert loaded["quality"] == "Smooth" and "unknown" not in loaded
+
+    bad = {
+        "quality": [],
+        "encoder": "turbo",
+        "sound": "yes",
+        "tv_ip": 5,
+        "display": True,
+        "recent_tvs": {},
+    }
+    saved.write_text(json.dumps(bad), "utf-8")
+    assert load_settings(saved) == missing
+
+    saved.write_text(json.dumps({"display": 1, "mute_pc": False}), "utf-8")
+    loaded = load_settings(saved)
+    assert loaded["display"] == 1 and loaded["mute_pc"] is False
 
 
 def test_tv_id_prefers_device_id():
@@ -168,6 +176,7 @@ def test_gui_options_follow_settings(app):
     assert opts == {
         "fps": 30,
         "bitrate_kbps": 3000,
+        "latency_ms": 170,
         "hwaccel": "none",
         "display": 0,
         "audio": False,
@@ -182,7 +191,9 @@ def test_gui_scans_a_remembered_tv_that_mdns_doesnt_list(tk_root, tmp_path, monk
         json.dumps({"tv": "old", "tv_ip": "10.9.9.9", "tv_name": "Old TV"}), "utf-8"
     )
     scanned = []
-    monkeypatch.setattr("airmirror.app.probe.find_port", lambda ip: scanned.append(ip) or 4242)
+    monkeypatch.setattr(
+        "airmirror.app.probe.find_port", lambda ip, last=0: scanned.append(ip) or 4242
+    )
     app = App(
         tk.Toplevel(tk_root),
         argv=[sys.executable, FAKE],
@@ -205,7 +216,9 @@ def test_gui_scans_a_remembered_tv_that_mdns_doesnt_list(tk_root, tmp_path, monk
 
 def test_gui_uses_a_typed_ip_and_learns_its_id_from_mdns(app, monkeypatch):
     scanned = []
-    monkeypatch.setattr("airmirror.app.probe.find_port", lambda ip: scanned.append(ip) or 4242)
+    monkeypatch.setattr(
+        "airmirror.app.probe.find_port", lambda ip, last=0: scanned.append(ip) or 4242
+    )
     assert pump(app.root, lambda: app.searched)
     assert not app.use_tv_ip("my tv")
     assert app.use_tv_ip(" 10.9.9.9 ")
@@ -219,6 +232,24 @@ def test_gui_uses_a_typed_ip_and_learns_its_id_from_mdns(app, monkeypatch):
     assert json.loads(app.settings_path.read_text("utf-8"))["tv"] == "a"
 
 
+def test_gui_recovers_from_a_scan_that_raises(app, monkeypatch):
+    def broken(ip, last=0):
+        raise OSError("no route")
+
+    monkeypatch.setattr("airmirror.app.probe.find_port", broken)
+    assert pump(app.root, lambda: app.searched)
+    app.use_tv_ip("10.9.9.9")
+    app.start()
+    assert pump(app.root, lambda: not app.probing and not app.active)
+    assert not app.start_when_found
+    assert any("scan of 10.9.9.9 failed: no route" in line for line in app.logs)
+
+    monkeypatch.setattr("airmirror.app.probe.find_port", lambda ip, last=0: 4242)
+    app.start()
+    assert pump(app.root, lambda: app.pin_dialog is not None)  # a later Start scans again
+    assert app.probed == ("10.9.9.9", 4242)
+
+
 def test_menu_offers_tvs_that_worked_before(tk_root, tmp_path, monkeypatch):
     settings = tmp_path / "settings.json"
     recent = [
@@ -227,7 +258,7 @@ def test_menu_offers_tvs_that_worked_before(tk_root, tmp_path, monkeypatch):
         "junk",
     ]
     settings.write_text(json.dumps({"recent_tvs": recent}), "utf-8")
-    monkeypatch.setattr("airmirror.app.probe.find_port", lambda ip: 4242)
+    monkeypatch.setattr("airmirror.app.probe.find_port", lambda ip, last=0: 4242)
     app = App(
         tk.Toplevel(tk_root),
         argv=[sys.executable, FAKE],
@@ -324,3 +355,145 @@ def test_quiet_controller_buttons_follow_session_state(app):
     assert pump(app.root, lambda: not app.active)
     assert app.start_button.cget("text") == "Start mirroring"
     assert app.controls["quality"].cget("state") == "normal"
+
+
+class FakeSpeaker:
+    muted = False
+
+    def mute(self):
+        FakeSpeaker.muted = True
+
+    def restore(self):
+        FakeSpeaker.muted = False
+
+
+@pytest.fixture
+def muting_app(app, monkeypatch):
+    """The app with its real mute rules, but no real speakers or power requests."""
+    FakeSpeaker.muted = False
+    monkeypatch.setattr("airmirror.app.SpeakerMute", FakeSpeaker)
+    monkeypatch.setattr("airmirror.app.keepawake.hold", lambda: None)
+    monkeypatch.setattr("airmirror.app.keepawake.release", lambda: None)
+    del app.on_streaming_started, app.on_streaming_stopped
+    return app
+
+
+def stream(app):
+    assert pump(app.root, lambda: app.tv and app.displays and app.audio_capable)
+    app.start()
+    assert pump(app.root, lambda: app.pin_dialog is not None)
+    enter_code(app, "1234")
+    assert pump(app.root, lambda: app.streaming)
+
+
+def test_label_names_the_screen_being_mirrored_when_the_saved_one_appears(app):
+    assert pump(app.root, lambda: app.displays)
+    both = app.displays
+    app._set(display=1)
+    app._set_displays(both[:1])  # the saved screen is asleep
+    stream(app)
+    assert app._display_label() == "Main"
+    app._set_displays(both)
+    assert app._display_label() == "Main"
+    app.choose_display(1)
+    assert app.switching and app._display_label() == "Left"
+
+
+def test_pc_is_muted_only_while_the_tv_plays_its_sound(muting_app):
+    app = muting_app
+    stream(app)
+    assert FakeSpeaker.muted
+    streaming = {"device_ip": app.target, "device": "TV", "state": "streaming"}
+    app._on_state({"streams": [{**streaming, "audio_error": "capture failed"}]})
+    assert not FakeSpeaker.muted
+    assert "isn't getting sound" in app._status()[0]
+    assert "no sound" in app._stream_summary()
+    app._on_state({"streams": [streaming]})
+    assert FakeSpeaker.muted
+
+
+def test_pc_keeps_its_sound_when_tv_sound_is_off(muting_app):
+    muting_app._set(sound=False)
+    stream(muting_app)
+    assert not FakeSpeaker.muted
+
+
+def test_refused_screen_switch_ends_cleanly(muting_app):
+    app = muting_app
+    stream(app)
+    app.sender.connect = lambda *_: {"ok": False, "error_kind": "failed"}
+    app.choose_display(1)
+    assert pump(app.root, lambda: app._error_text is not None)
+    assert not app.switching and not app.active and not FakeSpeaker.muted
+    assert app.start_button.cget("text") == "Start mirroring"
+
+
+def test_sender_crash_forgets_a_start_that_was_waiting_for_the_tv(app, monkeypatch):
+    monkeypatch.setattr(app, "_probe", lambda: None)
+    assert pump(app.root, lambda: app.searched)
+    app.tv = {"name": "Old TV", "ip": "10.9.9.9", "device_id": "old"}
+    app.start()
+    assert app.start_when_found
+    app.sender._proc.kill()
+    assert pump(app.root, lambda: app.sender_dead)
+    app._press_start()  # reads "Restart sender"
+    assert pump(app.root, lambda: app.last_state != "starting")
+    app._probed("10.9.9.9", 4242)
+    assert not app.active
+
+
+def test_start_scans_a_tv_picked_during_another_scan(app, monkeypatch):
+    assert pump(app.root, lambda: app.searched)
+    scanned = []
+    monkeypatch.setattr(app, "_probe", lambda: scanned.append(app.tv["ip"]))
+    app.tv = {"name": "New TV", "ip": "10.8.8.8"}
+    app.start()
+    app._probed("10.9.9.9", None)  # the older scan ends
+    assert scanned == ["10.8.8.8", "10.8.8.8"]
+
+
+def test_an_unexpected_error_is_logged_and_the_window_keeps_working(app):
+    def boom():
+        raise RuntimeError("surprise")
+
+    app.events.put((app.generation, "call", boom))
+    app.events.put((app.generation, "log", "later"))
+    assert pump(app.root, lambda: "later" in app.logs)
+    assert "RuntimeError: surprise" in app.logs
+    app.root.after(0, boom)
+    assert pump(app.root, lambda: list(app.logs).count("RuntimeError: surprise") == 2)
+
+
+def test_idle_scans_back_off_and_start_from_the_last_port(app, monkeypatch):
+    calls = []
+    monkeypatch.setattr("airmirror.app.probe.find_port", lambda ip, last=0: calls.append(last))
+    assert pump(app.root, lambda: app.searched)
+    app.settings["tv_port"] = 41887
+    app.settings["tv_ip"] = "10.9.9.9"
+    app.tv = {"name": "Old TV", "ip": "10.9.9.9", "device_id": "old"}
+    waits = []
+    for _ in range(6):
+        app._probe()
+        assert pump(app.root, lambda: not app.probing)
+        waits.append(app.probe_wait / PROBE_RETRY_S)
+    assert calls == [41887] * 6
+    assert waits == [2, 4, 8, 16, 20, 20]  # 20 x 15 s is the 5 minute cap
+
+
+def test_quick_reconnects_keep_one_redraw_timer(app):
+    stream(app)
+    for _ in range(5):
+        app._set_streaming(False)
+        app._set_streaming(True)
+    redraws = []
+    render = app.render
+    app.render = lambda: redraws.append(1) or render()
+    pump(app.root, lambda: False, 2.5)
+    assert len(redraws) == 2
+
+
+def test_weak_wifi_asks_for_a_longer_buffer(app):
+    app._set(quality="Weak Wi-Fi")
+    assert app._options()["latency_ms"] == 170
+    app._set(quality="60 fps")
+    assert app._options()["fps"] == 60 and "latency_ms" not in app._options()
