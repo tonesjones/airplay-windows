@@ -16,6 +16,7 @@ import shutil
 import threading
 import time
 import tkinter as tk
+import traceback
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from tkinter import simpledialog
@@ -29,33 +30,22 @@ from .sender import SenderError, SenderProcess, list_audio_devices
 QUALITY = {
     "Auto": {"fps": 0, "bitrate_kbps": 0},
     "Smooth": {"fps": 30, "bitrate_kbps": 8000},
-    "Weak Wi-Fi": {"fps": 30, "bitrate_kbps": 3000},
+    "60 fps": {"fps": 60, "bitrate_kbps": 0},
+    # One longer buffer for sound and picture together, so they stay in step.
+    "Weak Wi-Fi": {"fps": 30, "bitrate_kbps": 3000, "latency_ms": 170},
 }
-ENCODERS = {"nvenc": "NVENC", "auto": "Auto", "none": "Software"}
-MENU_TILES = ("quality", "encoder", "display")
+ENCODERS = {"nvenc": "NVENC", "none": "Software"}
 DEFAULT_AUDIO = "Default output"
 REFRESH_MS = 5000
 HINT_MS = 4000
-PROBE_RETRY_S = 15  # wait between direct scans of a TV that mDNS doesn't list
+# Wait after a direct scan of a TV that mDNS doesn't list. Doubles after each miss.
+PROBE_RETRY_S = 15
+PROBE_RETRY_MAX_S = 300
+START_RETRY_MS = 2000  # wait between scans while Start waits for the TV
 MAX_LOG_LINES = 1000
 MAX_RECENT_TVS = 5
 WIDTH = 400
 SETTINGS_PATH = Path(os.environ.get("APPDATA") or Path.home()) / "AirMirror" / "settings.json"
-
-# Segoe Fluent Icons / MDL2 Assets code points.
-GLYPH = {
-    "tv": "",
-    "power": "",
-    "sound": "",
-    "mute": "",
-    "screen_on": "",
-    "quality": "",
-    "encoder": "",
-    "display": "",
-    "down": "",
-    "right": "",
-    "lock": "",
-}
 
 # User-facing wording per error kind (from the protocol doc). Raw messages are never shown.
 ERROR_TEXT = {
@@ -76,7 +66,7 @@ def error_text(kind: str, tv: str) -> str:
 
 def default_encoder() -> str:
     # NVIDIA drivers install nvidia-smi. NVENC is the encoder verified on the Samsung.
-    return "nvenc" if shutil.which("nvidia-smi") else "auto"
+    return "nvenc" if shutil.which("nvidia-smi") else "none"
 
 
 def load_settings(path: Path) -> dict:
@@ -84,6 +74,7 @@ def load_settings(path: Path) -> dict:
         "tv": "",
         "tv_ip": "",
         "tv_name": "",
+        "tv_port": 0,  # where the TV last answered; only a first guess for a scan
         "sound": True,
         "mute_pc": True,
         "keep_awake": True,
@@ -119,7 +110,6 @@ def load_settings(path: Path) -> dict:
 
 class Tile(NamedTuple):
     key: str
-    glyph: str
     title: str
     sub: str
     on: bool
@@ -180,6 +170,9 @@ class App:
         self.active = False  # connecting, waiting for a code, or streaming
         self.streaming = False
         self.stream_started = 0.0
+        self.stream_display: int | None = None  # the screen this session shows
+        self.audio_failed = False  # this session's sound isn't reaching the TV
+        self.tick_id: str | None = None
         self.sender_dead = False
         self.pin_dialog: tk.Toplevel | None = None
         self.log_window: tk.Toplevel | None = None
@@ -191,10 +184,10 @@ class App:
         self.speaker: SpeakerMute | None = None
         self.awake = False
         self.probing = False
-        self.last_probe = 0.0
+        self.next_probe = 0.0  # time.monotonic() before which idle scans wait
+        self.probe_wait = PROBE_RETRY_S
         self.probed: tuple[str, int] | None = None  # (ip, port) a direct scan found
         self.start_when_found = False
-        self.connect_started = 0.0
         self.switching: str | None = None  # "stopping", then "starting", while changing screens
         self.hint: str | None = None
         self.hint_id: str | None = None
@@ -212,6 +205,8 @@ class App:
         self.scale = root.winfo_fpixels("1i") / 96
         self._build_ui()
 
+        # pyw has no console, so an unexpected error would otherwise vanish.
+        root._root().report_callback_exception = self._log_exception
         root.title("AirMirror")
         root.iconbitmap(default=str(ICON_PATH))
         root.configure(bg=self.c["bg"])
@@ -228,8 +223,7 @@ class App:
     # -- mirroring side effects -------------------------------------------
     def on_streaming_started(self) -> None:
         """Called on the transition into streaming."""
-        if self.settings["mute_pc"]:
-            self._mute_pc(True)
+        self._apply_mute()
         if self.settings["keep_awake"]:
             self._keep_awake(True)
 
@@ -238,6 +232,13 @@ class App:
         self._mute_pc(False)
         self._keep_awake(False)
 
+    def _tv_has_sound(self) -> bool:
+        return bool(self.settings["sound"] and self.audio_capable and not self.audio_failed)
+
+    def _apply_mute(self) -> None:
+        """Mutes the PC only while the TV plays its sound, so it's never silent everywhere."""
+        self._mute_pc(self.settings["mute_pc"] and self._tv_has_sound())
+
     def _mute_pc(self, on: bool) -> None:
         try:
             if on and not self.speaker:
@@ -245,8 +246,8 @@ class App:
                 speaker.mute()
                 self.speaker = speaker
             elif not on and self.speaker:
-                self.speaker.restore()
-                self.speaker = None
+                speaker, self.speaker = self.speaker, None
+                speaker.restore()
         except OSError as exc:
             self._log(f"[mute] {exc}")
 
@@ -445,7 +446,7 @@ class App:
             else:
                 value = tile.sub
                 if tile.key == "display":
-                    value = f"Screen {(self._display_index() or 0) + 1} — {value}"
+                    value = f"Screen {(self._shown_display() or 0) + 1} — {value}"
                 control.configure(text=value + "  ▾")
         audio_name = next(
             (d["name"] for d in self.audio_devices if d["id"] == self.settings["audio_id"]),
@@ -487,7 +488,7 @@ class App:
             parts.append(f"{self._display_label()} screen")
         if self.sender and self.sender.resolution:
             parts.append("{}×{}".format(*self.sender.resolution))
-        parts.append("sound on" if self.settings["sound"] and self.audio_capable else "no sound")
+        parts.append("sound on" if self._tv_has_sound() else "no sound")
         return "  /  ".join(parts)
 
     def _tiles(self) -> list[Tile]:
@@ -496,7 +497,6 @@ class App:
         return [
             Tile(
                 "sound",
-                GLYPH["sound"],
                 "TV sound",
                 ("On" if sound_on else "Off") if self.audio_capable else "Unavailable",
                 sound_on,
@@ -504,7 +504,6 @@ class App:
             ),
             Tile(
                 "mute_pc",
-                GLYPH["mute"],
                 "Mute PC",
                 "On" if s["mute_pc"] else "Off",
                 s["mute_pc"],
@@ -512,24 +511,21 @@ class App:
             ),
             Tile(
                 "keep_awake",
-                GLYPH["screen_on"],
                 "Screen on",
                 "On" if s["keep_awake"] else "Off",
                 s["keep_awake"],
                 True,
             ),
-            Tile("quality", GLYPH["quality"], "Quality", s["quality"], False, not locked),
+            Tile("quality", "Quality", s["quality"], False, not locked),
             Tile(
                 "encoder",
-                GLYPH["encoder"],
                 "Encoder",
-                ENCODERS.get(s["encoder"], "Auto"),
+                ENCODERS[s["encoder"]],
                 False,
                 not locked,
             ),
             Tile(
                 "display",
-                GLYPH["display"],
                 "Screen",
                 self._display_label(),
                 False,
@@ -545,10 +541,10 @@ class App:
         return not enabled and self.active and (key != "sound" or self.audio_capable)
 
     def _display_label(self) -> str:
-        index = self._display_index()
+        index = self._shown_display()
         if index is None:
             return "Main"
-        return display_names(self.displays).get(index, "Main")
+        return display_names(self.displays).get(index, f"Screen {index + 1}")
 
     def _status(self) -> tuple[str, str]:
         c = self.c
@@ -562,9 +558,9 @@ class App:
             text = "Mirroring"
             if self.sender and self.sender.resolution:
                 text += " {}×{}".format(*self.sender.resolution)
-            return text + (
-                " with sound" if self.settings["sound"] and self.audio_capable else ""
-            ), c["green"]
+            if self.audio_failed:
+                return text + ". The TV isn't getting sound.", c["red"]
+            return text + (" with sound" if self._tv_has_sound() else ""), c["green"]
         if self.pin_dialog:
             return f"Enter the code shown on {self.target_name or 'the TV'}.", c["accent"]
         if self.active and self.start_when_found:
@@ -598,7 +594,7 @@ class App:
         elif key == "mute_pc":
             self._set(mute_pc=not self.settings["mute_pc"])
             if self.streaming:
-                self._mute_pc(self.settings["mute_pc"])
+                self._apply_mute()
         elif key == "keep_awake":
             self._set(keep_awake=not self.settings["keep_awake"])
             if self.streaming:
@@ -685,7 +681,7 @@ class App:
         menu = self._menu()
         if not self.displays:
             self._heading(menu, "No screens found yet")
-        names, current = display_names(self.displays), self._display_index()
+        names, current = display_names(self.displays), self._shown_display()
         for d in self.displays:
             index = d.get("index")
             self._option(
@@ -761,6 +757,7 @@ class App:
         """Pick a TV that mDNS doesn't list, then ask it for its AirPlay port directly."""
         self._choose_tv(tv)
         self.probed = None
+        self.probe_wait = PROBE_RETRY_S
         self._probe()
         self.render()
 
@@ -794,6 +791,10 @@ class App:
                 text.delete("1.0", f"{count - MAX_LOG_LINES}.0")
             text.see("end")
             text.configure(state="disabled")
+
+    def _log_exception(self, *exc_info) -> None:
+        for line in "".join(traceback.format_exception(*exc_info)).splitlines():
+            self._log(line)
 
     def _show_log(self) -> None:
         if self.log_window:
@@ -868,6 +869,8 @@ class App:
         self._cancel_switch()
         self._set_streaming(False)
         self.active = False
+        self.start_when_found = False
+        self.probing = False  # a scan's result may be among the dropped events
         self.target = None
         self._error_text = None
         self.last_state = "starting"
@@ -913,7 +916,10 @@ class App:
                 gen, kind, data = self.events.get_nowait()
                 if gen != self.generation:
                     continue
-                self._handle(kind, data)
+                try:
+                    self._handle(kind, data)
+                except Exception as exc:  # one bad event must not stop the window updating
+                    self._log_exception(exc)
         except queue.Empty:
             pass
         if not self.closing:
@@ -940,6 +946,7 @@ class App:
             self._close_pin_dialog()
             self._set_streaming(False)
             self.active = False
+            self.start_when_found = False
             self.sender_dead = True
             self.last_state = "stopped"
             self._error_text = "The sender stopped."
@@ -970,14 +977,20 @@ class App:
 
     def choose_display(self, index: int) -> None:
         """Picks a screen. While mirroring, reconnects to show it; the TV keeps the pairing."""
-        if index == self._display_index():
-            return
+        shown = self._shown_display()
         self._set(display=index)
-        if self._can_switch_display():
+        if index != shown and self._can_switch_display():
+            self.stream_display = index
             self.switching = "stopping"
             target = self.target
             self._bg(lambda: self.sender.disconnect(target))
             self.render()
+
+    def _shown_display(self) -> int | None:
+        """The screen on the TV while mirroring, else the one Start would use."""
+        if self.active and self.stream_display is not None:
+            return self.stream_display
+        return self._display_index()
 
     def _display_index(self) -> int | None:
         indices = [d.get("index") for d in self.displays]
@@ -993,13 +1006,13 @@ class App:
     def _auto_refresh(self) -> None:
         if self.closing:
             return
+        self.root.after(REFRESH_MS, self._auto_refresh)
         self.refresh_displays()
         if not self.active:
             self.refresh_receivers()
-            stale = time.monotonic() - self.last_probe > PROBE_RETRY_S
-            if self.searched and self._tv_port() is None and stale:
+            due = time.monotonic() >= self.next_probe
+            if self.searched and self._tv_port() is None and due:
                 self._probe()
-        self.root.after(REFRESH_MS, self._auto_refresh)
 
     def _set_receivers(self, devices) -> None:
         self.receivers = devices
@@ -1032,7 +1045,19 @@ class App:
         return None
 
     def _remember_tv(self) -> None:
-        self._set(tv=tv_id(self.tv), tv_ip=self.tv["ip"], tv_name=self.tv.get("name", ""))
+        self._set(
+            tv=tv_id(self.tv),
+            tv_ip=self.tv["ip"],
+            tv_name=self.tv.get("name", ""),
+            tv_port=self._last_port(),
+        )
+
+    def _last_port(self) -> int:
+        """Where the TV last answered, or 0. It may have moved, so only use it as a first guess."""
+        port = self._tv_port() or self.tv.get("port")
+        if not port and self.tv["ip"] == self.settings["tv_ip"]:
+            port = self.settings["tv_port"]
+        return port or 0
 
     def _add_recent_tv(self) -> None:
         tv = {
@@ -1052,12 +1077,11 @@ class App:
         if self.probing or not self.tv:
             return
         self.probing = True
-        self.last_probe = time.monotonic()
-        ip = self.tv["ip"]
+        ip, last_port = self.tv["ip"], self._last_port()
 
         def work():
             try:
-                port = probe.find_port(ip)
+                port = probe.find_port(ip, last_port)
             except Exception as exc:
                 error = exc  # `exc` is unbound once the except block ends
                 self.events.put((self.generation, "call", lambda: self._probe_failed(ip, error)))
@@ -1066,12 +1090,22 @@ class App:
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _probed(self, ip: str, port: int | None) -> None:
+    def _probe_ended(self, found: bool) -> None:
         self.probing = False
+        self.probe_wait = PROBE_RETRY_S if found else min(self.probe_wait * 2, PROBE_RETRY_MAX_S)
+        self.next_probe = time.monotonic() + self.probe_wait
+
+    def _probed(self, ip: str, port: int | None) -> None:
+        self._probe_ended(bool(port))
         if not self.tv or self.tv["ip"] != ip:
+            # Another TV was picked during the scan. Scan that one, now if Start waits for it.
+            self.next_probe = 0.0
+            if self.start_when_found:
+                self._probe()
             return
         if port:
             self.probed = (ip, port)
+            self._set(tv_port=port)
             self._log(f"[probe] {self.tv.get('name', ip)} answered directly on port {port}")
         if self.start_when_found:
             if port:
@@ -1079,10 +1113,14 @@ class App:
                 self.active = False
                 self.start()
             else:
-                self._probe()  # keep trying quietly until it answers or Cancel
+                self.root.after(START_RETRY_MS, self._retry_start)
+
+    def _retry_start(self) -> None:
+        if self.start_when_found and not self.closing:
+            self._probe()  # keep trying quietly until it answers or Cancel
 
     def _probe_failed(self, ip: str, exc: Exception) -> None:
-        self.probing = False
+        self._probe_ended(False)
         self._log(f"[probe] scan of {ip} failed: {exc}")
         if self.start_when_found:  # don't retry at once: a scan that raised will likely raise again
             self.start_when_found = False
@@ -1109,7 +1147,8 @@ class App:
         self.shown_errors.clear()
         self._error_text = None
         self.active = True
-        self.connect_started = time.monotonic()
+        self.stream_display = None
+        self.audio_failed = False
         self.render()
         # Always the discovered port: the Samsung's changes on every reboot, and it's never 7000.
         port = self._tv_port()
@@ -1118,6 +1157,7 @@ class App:
             self._probe()
             return
         opts, target = self._options(), self.target
+        self.stream_display = opts.get("display")
         self._bg(lambda: self.sender.connect(target, port, opts), self._connect_reply)
 
     def _connect_reply(self, reply) -> None:
@@ -1126,6 +1166,7 @@ class App:
             self._log(f"[connect refused: {kind}]")
             self._error_text = error_text(kind, self.target_name)
             self.active = False
+            self._cancel_switch()
             self.render()
 
     def stop(self) -> None:
@@ -1146,6 +1187,8 @@ class App:
         )
         if mine and mine.get("device"):
             self.target_name = mine["device"]
+        if mine:
+            self._set_audio_failed(mine.get("audio_error", ""))
         self._set_streaming(bool(mine and mine.get("state") == "streaming"))
 
         if mine and mine.get("state") == "pin_required":
@@ -1163,8 +1206,7 @@ class App:
                     self.probed = None  # the port may have changed; scan again next time
         if mine is not None:
             self.active = True
-            if not mine.get("audio_error"):
-                self._error_text = None
+            self._error_text = None
         elif self.target is not None:
             self.active = False
             if self.switching == "stopping":
@@ -1175,6 +1217,15 @@ class App:
         if self.switching == "starting" and self.streaming:
             self.switching = None
         self.render()
+
+    def _set_audio_failed(self, error: str) -> None:
+        if bool(error) == self.audio_failed:
+            return
+        self.audio_failed = bool(error)
+        if error:
+            self._log(f"[sound] {error}")
+        if self.streaming:
+            self._apply_mute()
 
     def _cancel_switch(self) -> None:
         if self.switching:
@@ -1190,16 +1241,19 @@ class App:
             self._remember_tv()
             self._add_recent_tv()
             self.on_streaming_started()
-            self.root.after(1000, self._tick)
+            self._tick()
         elif not value and self.streaming:
             self.streaming = False
             if not self.switching:  # PC mute and keep-awake stay on through a screen switch
                 self.on_streaming_stopped()
 
     def _tick(self) -> None:
+        if self.tick_id:
+            self.root.after_cancel(self.tick_id)
+            self.tick_id = None
         if self.streaming and not self.closing:
+            self.tick_id = self.root.after(1000, self._tick)
             self.render()
-            self.root.after(1000, self._tick)
 
     # -- PIN dialog -------------------------------------------------------
     def _show_pin_dialog(self, kind: str) -> None:

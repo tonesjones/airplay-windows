@@ -6,7 +6,7 @@ Miracast (`Win + K`) finds the TV but can't connect. Everything here is free and
 
 The AirPlay sender is [open-airplay](https://github.com/parsakhaz/open-airplay), a Windows port
 of [doubletake](https://github.com/omarroth/doubletake). This repo builds it from a pinned commit,
-adds two Samsung fixes in [`patches/`](patches/), and wraps it in setup scripts and a small
+applies the patches in [`patches/`](patches/), and wraps it in setup scripts and a small
 window, AirMirror.
 
 | Ready to mirror (light theme) | Mirroring (dark theme) |
@@ -120,10 +120,10 @@ that TV for its AirPlay port directly, and it keeps asking until the TV answers 
 | Control | What it does |
 |---|---|
 | **TV sound** | Sends the PC's sound to the TV. To capture another output, choose **Audio source** under **Quality & audio settings**. |
-| **Mute PC while mirroring** | Mutes the PC's speakers while mirroring, then restores them. The TV still gets the sound. |
+| **Mute PC while mirroring** | Mutes the PC's speakers while the TV plays the sound, then restores them. If **TV sound** is off or the sound can't be captured, the PC keeps its sound. |
 | **Keep screen awake** | Keeps the PC's monitor awake while mirroring, so the TV picture doesn't freeze. |
-| **Quality** | **Auto** lets the TV choose. **Smooth** sends 30 fps at 8 Mbps. **Weak Wi-Fi** sends 30 fps at 3 Mbps. |
-| **Encoder** | **NVENC** uses an NVIDIA graphics card. **Software** uses the CPU. **Auto** lets the sender choose. On a PC with an NVIDIA driver, the window starts on **NVENC**. |
+| **Quality** | **Auto** lets the TV choose. **Smooth** sends 30 fps at 8 Mbps. **60 fps** suits video and games, and needs a TV that accepts 60 fps. **Weak Wi-Fi** sends 30 fps at 3 Mbps and buffers for 170 ms, which adds a little lag to reduce stutter. |
+| **Encoder** | **NVENC** uses an NVIDIA graphics card. **Software** uses the CPU. On a PC with an NVIDIA driver, the window starts on **NVENC**. |
 | **Screen** | Picks which monitor to mirror. |
 
 Stop mirroring to change **TV sound**, **Quality**, **Encoder**, or **Audio source**.
@@ -215,13 +215,17 @@ PowerShell window.
 - One TV model is tested: the Samsung UNU710D. Other AirPlay TVs may need fixes like the ones in
   `patches/`.
 - It uses only the TV's native AirPlay. It has no Miracast or browser mode.
-- The window defaults to the NVENC encoder, which needs an NVIDIA graphics card. Software
+- On a PC with an NVIDIA graphics card, the window defaults to the NVENC encoder. Software
   encoding (libx264) hasn't been tested on the TV since the first attempt, which failed.
 - The app never changes the TV's volume. Use the TV remote.
 - The PC monitor must stay awake. Windows turns it off after its idle timeout, and the TV picture
   then freezes. In the AirMirror window, **Keep screen awake** keeps the monitor awake while
   mirroring. From the command line, change the idle timeout in Windows' power settings.
-- The tested TV accepts up to 1920x1080, so a 1440p desktop is scaled down to fit.
+- The tested TV accepts up to 1920x1080, so a 1440p desktop is scaled down to fit. The CPU does
+  that scaling. With NVENC, a screen that is already 1920x1080 stays on the graphics card and uses
+  much less CPU.
+- **60 fps**, the **Weak Wi-Fi** buffer and the graphics-card path have run only against a simulated
+  receiver or a local capture, not on a TV.
 - Streaming apps that protect their video can show a black area on the TV.
 
 ## How it works
@@ -231,12 +235,14 @@ because Samsung TVs don't ask for it. FFmpeg captures the screen through Windows
 Duplication (`ddagrab`) and encodes it as H.264. The sender captures the PC's sound with WASAPI
 loopback and sends it as ALAC. Video and sound go to the TV encrypted with ChaCha20-Poly1305.
 
-The two patches fix problems found on Samsung TVs:
+The first two patches fix problems found on Samsung TVs. The third saves CPU time:
 
 - `0001-ntp-fallback.patch` ports doubletake PR #61. Some Samsung TVs advertise one clock-sync
   method (PTP) but only work with another (NTP), and the patch retries with NTP.
 - `0002-never-set-receiver-volume.patch` stops the sender from setting the TV's volume.
   Unpatched, it set the volume to maximum.
+- `0003-gpu-frames.patch` sends captured frames straight to NVENC when the screen already has the
+  size the TV asked for. If that fails, the sender copies them through the CPU as before.
 
 ## License
 

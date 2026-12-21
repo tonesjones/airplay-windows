@@ -64,6 +64,7 @@ TV, the fallback is a browser stream that the TV opens.
 | T8 | Integrate and merge | All PRs merged; GUI works end to end with the real binary | todo |
 | T9 | README and final pass | README covers setup, pairing, limits and troubleshooting | done (#8) |
 | T10 | Hardware test (owner) | Desktop and sound on the TV for 5+ minutes; second Start reuses the pairing | **mostly done**: picture, sound and volume confirmed live on the TV (see the log). The pairing reuse worked: no PIN on the second connect |
+| T8 | Review fixes, 2026-12-21 (branch `review-fixes`) | See the T8 list below; pytest, ruff and the sender's Go tests pass | built and simulated; **not yet run on the TV** |
 
 ## Status log
 
@@ -160,6 +161,28 @@ TV, the fallback is a browser stream that the TV opens.
   window scans directly only a TV it has saved, which it does after a first connection. Mirrored
   with `tv_test.py` instead (port 41887, no code asked). T4c (#6) adds recent TVs, a typed-IP fallback and the shortcut.
 
+### T8 review fixes
+
+Each bug has a test that fails on the old code.
+
+- **Screen label:** the window names the screen being mirrored, even when the saved screen appears
+  mid-session, and picking the saved screen switches to it.
+- **Mute PC:** the PC is muted only while the TV gets its sound. If sound capture fails, the PC is
+  unmuted and the window says so. The speakers that were muted are the ones restored.
+- **Refused screen switch:** the PC is unmuted and the button returns to Start.
+- **Pending start:** a sender crash or restart clears it, so mirroring never starts unasked.
+- **Unexpected errors:** they go to the log and the window keeps working.
+- **Bad saved settings:** they fall back to defaults (from the parked `settings-and-scan-recovery`).
+- **TV scan:** tries the last known port first, then 32768-60999 (every port seen so far), then the
+  rest. Idle scans back off from 15 seconds to 5 minutes.
+- **Encoder:** **Auto** is gone, because on Windows it always meant software encoding.
+- **Quality:** adds **60 fps**. **Weak Wi-Fi** also asks for a 170 ms buffer. The default buffer is
+  unchanged, because its sound and picture timing is what was verified on the TV.
+- **GPU capture:** `patches/0003-gpu-frames.patch` keeps frames on the graphics card when NVENC is
+  on and the screen is the same size as the TV picture. If that fails to start, it uses the old path.
+  A larger screen still scales on the CPU: FFmpeg's `scale_d3d11` rejects desktop frames, and
+  `scale_cuda` only cut CPU use from 28% to 18% of a core.
+
 ## Next action
 
 1. Merged 2026-10-30: #7 (scan stops at the first port that answers), #8 (README) and #9
@@ -177,10 +200,8 @@ TV, the fallback is a browser stream that the TV opens.
    (`ui.set_window_icon`), and the `.ico` has pixel-snapped strokes plus 30, 36 and 42 px images.
    Checked the icon sizes the window reports; not yet looked at on the taskbar.
 4. Not planned now: review `browser-fallback` (T7). Native AirPlay works, so it's only a backup.
-5. Parked (2026-10-27): local branch `settings-and-scan-recovery` (not pushed, tests pass,
-   never run on the TV). It makes `load_settings` fall back to defaults for bad saved values, and
-   clears `probing` when a scan raises an error so later scans still run. Use it only if either
-   problem shows up.
+5. T8 on the TV, with the owner: rerun `setup.ps1` (not while mirroring), then check a 1080p screen
+   with NVENC (GPU capture), **60 fps**, **Weak Wi-Fi** (sound and picture in step), and a screen switch.
 
 **Don't run `setup.ps1` while a mirror session is running.** It rebuilds `bin\open-airplay.exe`,
 which is locked while the sender runs.
